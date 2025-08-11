@@ -1,0 +1,756 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Retro Tile Driving — Pixelcar Demo</title>
+<style>
+  :root {
+    --bg: #6bb76b;
+    --ui-bg: rgba(10,10,10,0.6);
+    --ui-fg: #eaf7ff;
+  }
+  html,body { height:100%; margin:0; background:var(--bg); font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial; }
+  #container { display:flex; align-items:center; justify-content:center; height:100vh; }
+  canvas { image-rendering: pixelated; /* ensure chunky pixels when scaled */ display:block; }
+  #ui {
+    position: absolute;
+    left: 16px;
+    top: 12px;
+    color: var(--ui-fg);
+    background: var(--ui-bg);
+    padding: 10px 12px;
+    border-radius: 10px;
+    font-size:13px;
+    line-height:1.4;
+    user-select:none;
+  }
+  #hud {
+    position: absolute;
+    right: 18px;
+    bottom: 18px;
+    color: var(--ui-fg);
+    background: var(--ui-bg);
+    padding: 8px 10px;
+    border-radius: 8px;
+    font-size:13px;
+    text-align:center;
+  }
+  #minimap {
+    position: absolute;
+    right: 18px;
+    top: 18px;
+    background: rgba(0,0,0,0.45);
+    padding:8px;
+    border-radius:8px;
+  }
+  .small { font-size:12px; color:#cfeeff; }
+  .hint { opacity:0.9; margin-top:6px; color:#e1f6ff; font-weight:600; }
+</style>
+</head>
+<body>
+<div id="container">
+  <!-- We'll magnify the internal "game canvas" to achieve chunky pixel look.
+       The internal resolution is small (e.g., 320x200) and the displayed canvas
+       will be scaled up for retro feel. -->
+  <canvas id="game" width="640" height="480" style="width:960px; height:720px;"></canvas>
+  <div id="ui">
+    <div style="font-weight:700">Retro Tile Driving — Pixelcar</div>
+    <div class="small">W / ↑ : throttle &nbsp;&nbsp; S / ↓ : brake/reverse</div>
+    <div class="small">A / D : steer &nbsp;&nbsp; Space : handbrake (boost)</div>
+    <div class="hint">Drive on the roads. Don’t crash into trees or water!</div>
+  </div>
+  <div id="minimap"></div>
+  <div id="hud"></div>
+</div>
+
+<script>
+/* =====================================================
+   Retro Tile Driving — single-file demo
+   Features:
+    - Tilemap world (procedural)
+    - Chunky pixel rendering (nearest neighbor)
+    - Car physics (accel, brake, steering, friction)
+    - Collision detection with non-driveable tiles
+    - Camera centered on car
+    - Minimap and HUD
+   ===================================================== */
+
+/* ---------------------------
+   CONFIGURATION
+   --------------------------- */
+const CONFIG = {
+  // internal canvas resolution (kept small for pixel look)
+  internalWidth: 320,
+  internalHeight: 240,
+
+  // tile settings
+  tileSize: 16,        // tile pixel size in internal canvas pixels
+  mapCols: 128,        // world width in tiles
+  mapRows: 128,        // world height in tiles
+
+  // display scale on page (CSS width/height set in <canvas> style)
+  displayScale: 3,     // how much to scale the internal canvas for the pixel effect
+
+  // car physics
+  car: {
+    width: 10,        // in internal pixels (so car appears ~10px wide)
+    height: 18,       // length in pixels
+    maxSpeed: 3.4,    // max forward speed (internal px / frame)
+    maxReverse: -1.2, // max reverse speed
+    accel: 0.12,
+    brakeForce: 0.22,
+    steerSpeed: 0.035, // how quickly steering changes angle
+    friction: 0.985,
+    traction: 0.88,   // lower traction => more drift
+    handbrakeBoost: 0.18
+  },
+
+  // camera
+  cam: {
+    // camera is centered on car but can be smoothed
+    lerp: 0.12
+  },
+
+  // minimap size (in CSS pixels)
+  minimap: { w: 160, h: 160 },
+
+  randomSeed: 1337   // for reproducible world
+};
+
+/* ---------------------------
+   UTILITIES
+   --------------------------- */
+// simple seeded random (mulberry32)
+function createRng(seed) {
+  let t = seed >>> 0;
+  return function() {
+    t += 0x6D2B79F5;
+    let r = Math.imul(t ^ t >>> 15, 1 | t);
+    r ^= r + Math.imul(r ^ r >>> 7, 61 | r);
+    return ((r ^ r >>> 14) >>> 0) / 4294967296;
+  }
+}
+const rand = createRng(CONFIG.randomSeed);
+
+// clamp
+const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
+
+/* ---------------------------
+   CANVAS SETUP
+   --------------------------- */
+const canvas = document.getElementById('game');
+canvas.width = CONFIG.internalWidth;
+canvas.height = CONFIG.internalHeight;
+const ctx = canvas.getContext('2d');
+ctx.imageSmoothingEnabled = false; // nearest-neighbor for crisp pixels
+
+// create minimap canvas
+const minimapDiv = document.getElementById('minimap');
+const miniCanvas = document.createElement('canvas');
+miniCanvas.width = CONFIG.minimap.w;
+miniCanvas.height = CONFIG.minimap.h;
+miniCanvas.style.width = CONFIG.minimap.w + 'px';
+miniCanvas.style.height = CONFIG.minimap.h + 'px';
+miniCanvas.style.display = 'block';
+miniCanvas.style.borderRadius = '6px';
+minimapDiv.appendChild(miniCanvas);
+const miniCtx = miniCanvas.getContext('2d');
+miniCtx.imageSmoothingEnabled = false;
+
+// HUD element
+const hud = document.getElementById('hud');
+
+/* ---------------------------
+   WORLD / TILEMAP
+   --------------------------- */
+// tile codes
+const TILE = {
+  GRASS: 0,
+  ROAD: 1,
+  DIRT: 2,
+  WATER: 3,
+  TREE: 4
+};
+
+// create an empty map
+const map = new Array(CONFIG.mapRows);
+for (let r=0;r<CONFIG.mapRows;r++) {
+  map[r] = new Uint8Array(CONFIG.mapCols);
+}
+
+// naive procedural generation: base = grass, add river, roads and random trees
+function generateMap() {
+  // base grass
+  for (let r=0;r<CONFIG.mapRows;r++) {
+    for (let c=0;c<CONFIG.mapCols;c++) {
+      map[r][c] = TILE.GRASS;
+    }
+  }
+
+  // add noise patches of dirt
+  for (let i=0;i<4000;i++) {
+    const cx = Math.floor(rand()*CONFIG.mapCols);
+    const cy = Math.floor(rand()*CONFIG.mapRows);
+    const radius = 1 + Math.floor(rand()*3);
+    for (let y=cy-radius;y<=cy+radius;y++) {
+      for (let x=cx-radius;x<=cx+radius;x++) {
+        if (x>=0 && y>=0 && x<CONFIG.mapCols && y<CONFIG.mapRows) {
+          if (rand() > 0.25) map[y][x] = TILE.DIRT;
+        }
+      }
+    }
+  }
+
+  // add a winding river (water) — simple random walk across map
+  let rx = Math.floor(CONFIG.mapCols * 0.2);
+  let ry = Math.floor(CONFIG.mapRows * 0.1 + rand()*CONFIG.mapRows*0.8);
+  for (let i=0;i<CONFIG.mapCols*2;i++) {
+    const width = 2 + Math.floor(rand()*2);
+    for (let w=-width; w<=width; w++) {
+      for (let k=-1;k<=1;k++) {
+        const nx = clamp(rx + k, 0, CONFIG.mapCols-1);
+        const ny = clamp(ry + w, 0, CONFIG.mapRows-1);
+        map[ny][nx] = TILE.WATER;
+      }
+    }
+    // step
+    rx += 1 + Math.floor(rand()*2);
+    ry += Math.floor(rand()*3) - 1;
+    if (rx >= CONFIG.mapCols-6) {
+      rx = Math.floor(CONFIG.mapCols*0.6 + rand()*CONFIG.mapCols*0.3);
+      ry = Math.floor(rand()*CONFIG.mapRows);
+    }
+  }
+
+  // add main roads: horizontal and vertical highways with branches
+  function paintRoad(x1,y1,x2,y2, thickness=2) {
+    // Bresenham-ish line
+    const dx = Math.abs(x2-x1);
+    const dy = Math.abs(y2-y1);
+    const sx = x1<x2 ? 1 : -1;
+    const sy = y1<y2 ? 1 : -1;
+    let err = dx - dy;
+    let x = x1, y = y1;
+    while(true) {
+      for (let tx=-thickness; tx<=thickness; tx++) {
+        for (let ty=-thickness; ty<=thickness; ty++) {
+          const nx = x+tx, ny = y+ty;
+          if (nx>=0 && ny>=0 && nx<CONFIG.mapCols && ny<CONFIG.mapRows) {
+            map[ny][nx] = TILE.ROAD;
+          }
+        }
+      }
+      if (x===x2 && y===y2) break;
+      let e2 = 2*err;
+      if (e2 > -dy) { err -= dy; x += sx; }
+      if (e2 < dx) { err += dx; y += sy; }
+    }
+  }
+
+  // primary roads
+  const midX = Math.floor(CONFIG.mapCols/2);
+  const midY = Math.floor(CONFIG.mapRows/2);
+  paintRoad(2, midY-12, CONFIG.mapCols-3, midY+12, 1);
+  paintRoad(midX-10, 2, midX+10, CONFIG.mapRows-3, 1);
+
+  // radial roads & smaller streets
+  for (let i=0;i<8;i++) {
+    const angle = (i / 8) * Math.PI * 2;
+    const x2 = Math.floor(midX + Math.cos(angle) * (CONFIG.mapCols*0.45));
+    const y2 = Math.floor(midY + Math.sin(angle) * (CONFIG.mapRows*0.45));
+    paintRoad(midX, midY, x2, y2, 1);
+  }
+
+  // add random short roads
+  for (let i=0;i<60;i++) {
+    const rx1 = Math.floor(rand()*CONFIG.mapCols);
+    const ry1 = Math.floor(rand()*CONFIG.mapRows);
+    const rx2 = clamp(rx1 + Math.floor(rand()*20)-10, 0, CONFIG.mapCols-1);
+    const ry2 = clamp(ry1 + Math.floor(rand()*20)-10, 0, CONFIG.mapRows-1);
+    paintRoad(rx1, ry1, rx2, ry2, 0);
+  }
+
+  // sprinkle trees on non-road, non-water tiles
+  for (let r=0;r<CONFIG.mapRows;r++) {
+    for (let c=0;c<CONFIG.mapCols;c++) {
+      if (map[r][c] === TILE.GRASS || map[r][c] === TILE.DIRT) {
+        if (rand() < 0.08) map[r][c] = TILE.TREE;
+      }
+    }
+  }
+
+  // carve clear area near center where player will start
+  for (let dy=-6; dy<=6; dy++) {
+    for (let dx=-6; dx<=6; dx++) {
+      const x = midX + dx;
+      const y = midY + dy;
+      if (x>=0 && y>=0 && x<CONFIG.mapCols && y<CONFIG.mapRows) {
+        map[y][x] = TILE.ROAD;
+      }
+    }
+  }
+}
+generateMap();
+
+/* ---------------------------
+   RENDERING HELPERS (pixel style graphics)
+   --------------------------- */
+// Colors for tiles (internal resolution)
+const COLORS = {
+  grass: '#3c9a3c',
+  dirt: '#8b6f3f',
+  road: '#3e3e3e',
+  roadLine: '#f5f5f5',
+  water: '#286b9a',
+  treeTrunk: '#5b3a1a',
+  treeTop: '#145a23'
+};
+
+// draw a tile at tile coords (tx,ty) onto main context at pixel coords (px,py)
+function drawTile(ctx, tileCode, px, py, size) {
+  switch (tileCode) {
+    case TILE.GRASS:
+      ctx.fillStyle = COLORS.grass;
+      ctx.fillRect(px, py, size, size);
+      // add tiny pixel variation for retro vibe
+      if (((px+py) & 12) === 0) {
+        ctx.fillStyle = '#47a047';
+        ctx.fillRect(px+1, py+1, 1, 1);
+      }
+      break;
+    case TILE.DIRT:
+      ctx.fillStyle = COLORS.dirt;
+      ctx.fillRect(px, py, size, size);
+      break;
+    case TILE.ROAD:
+      // road base
+      ctx.fillStyle = COLORS.road;
+      ctx.fillRect(px, py, size, size);
+      // draw dashed center line if tile is part of center
+      // simple heuristic: if tile above/below are road, draw dashed center vertically
+      // but for simplicity, draw dotted center every few tiles
+      if ((Math.floor(px/size) + Math.floor(py/size)) % 3 === 0) {
+        ctx.fillStyle = COLORS.roadLine;
+        // small center dot
+        ctx.fillRect(px + Math.floor(size*0.45), py + Math.floor(size*0.1), Math.max(1, Math.floor(size*0.12)), Math.max(1, Math.floor(size*0.12)));
+      }
+      break;
+    case TILE.WATER:
+      ctx.fillStyle = COLORS.water;
+      ctx.fillRect(px, py, size, size);
+      // some ripples
+      ctx.fillStyle = '#2f88c0';
+      if ((px+py) & 8) ctx.fillRect(px+2, py+2, 2, 1);
+      break;
+    case TILE.TREE:
+      // tree trunk and top as simple pixel block
+      // trunk
+      ctx.fillStyle = COLORS.treeTrunk;
+      ctx.fillRect(px + Math.floor(size*0.45), py + Math.floor(size*0.6), Math.max(1, Math.floor(size*0.12)), Math.max(1, Math.floor(size*0.25)));
+      // canopy
+      ctx.fillStyle = COLORS.treeTop;
+      ctx.fillRect(px + Math.floor(size*0.12), py + Math.floor(size*0.05), Math.max(2, Math.floor(size*0.75)), Math.max(2, Math.floor(size*0.6)));
+      break;
+    default:
+      ctx.fillStyle = '#000';
+      ctx.fillRect(px, py, size, size);
+  }
+}
+
+/* ---------------------------
+   CAR SPRITE (drawn to an offscreen canvas)
+   --------------------------- */
+const carCanvas = document.createElement('canvas');
+carCanvas.width = CONFIG.car.width = CONFIG.car.width || 10;
+carCanvas.height = CONFIG.car.height = CONFIG.car.height || 18;
+carCanvas.width = CONFIG.car.width;
+carCanvas.height = CONFIG.car.height;
+const carCtx = carCanvas.getContext('2d');
+carCtx.imageSmoothingEnabled = false;
+
+// draw a small pixel-art car (top-down)
+function drawCarSprite() {
+  const w = carCanvas.width, h = carCanvas.height;
+  // clear
+  carCtx.clearRect(0,0,w,h);
+  // body
+  carCtx.fillStyle = '#ff4b4b';
+  carCtx.fillRect(1, 3, w-2, h-6);
+  // roof / window
+  carCtx.fillStyle = '#cfefff';
+  carCtx.fillRect(2, 5, w-4, Math.max(2, Math.floor(h*0.28)));
+  // wheels (left/right)
+  carCtx.fillStyle = '#222';
+  carCtx.fillRect(0, 2, 2, 3);
+  carCtx.fillRect(w-2, 2, 2, 3);
+  carCtx.fillRect(0, h-5, 2, 3);
+  carCtx.fillRect(w-2, h-5, 2, 3);
+  // headlight pixels
+  carCtx.fillStyle = '#fff199';
+  carCtx.fillRect(w-2, Math.floor(h/2)-1, 1, 2);
+}
+drawCarSprite();
+
+/* ---------------------------
+   PLAYER / CAR STATE
+   --------------------------- */
+const player = {
+  x: CONFIG.mapCols/2 * CONFIG.tileSize, // position in internal pixels
+  y: CONFIG.mapRows/2 * CONFIG.tileSize,
+  angle: 0,    // radians; 0 = pointing up (negative y)
+  vx: 0, vy: 0,
+  speed: 0
+};
+
+// spawn the car on the nearest road tile around center if possible
+function placeCarOnRoad() {
+  const centerTileX = Math.floor(CONFIG.mapCols/2);
+  const centerTileY = Math.floor(CONFIG.mapRows/2);
+  // find nearby road tile
+  for (let r=-6;r<=6;r++) {
+    for (let c=-6;c<=6;c++) {
+      const tx = centerTileX + c, ty = centerTileY + r;
+      if (tx>=0 && ty>=0 && tx<CONFIG.mapCols && ty<CONFIG.mapRows) {
+        if (map[ty][tx] === TILE.ROAD) {
+          player.x = tx * CONFIG.tileSize + CONFIG.tileSize/2;
+          player.y = ty * CONFIG.tileSize + CONFIG.tileSize/2;
+          player.angle = -Math.PI/2; // point upward on spawn
+          return;
+        }
+      }
+    }
+  }
+}
+placeCarOnRoad();
+
+/* ---------------------------
+   INPUT
+   --------------------------- */
+const input = {
+  up: false, down:false, left:false, right:false, handbrake:false
+};
+window.addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if (k === 'w' || e.key === 'ArrowUp') input.up = true;
+  if (k === 's' || e.key === 'ArrowDown') input.down = true;
+  if (k === 'a' || e.key === 'ArrowLeft') input.left = true;
+  if (k === 'd' || e.key === 'ArrowRight') input.right = true;
+  if (e.code === 'Space') input.handbrake = true;
+});
+window.addEventListener('keyup', (e) => {
+  const k = e.key.toLowerCase();
+  if (k === 'w' || e.key === 'ArrowUp') input.up = false;
+  if (k === 's' || e.key === 'ArrowDown') input.down = false;
+  if (k === 'a' || e.key === 'ArrowLeft') input.left = false;
+  if (k === 'd' || e.key === 'ArrowRight') input.right = false;
+  if (e.code === 'Space') input.handbrake = false;
+});
+
+/* ---------------------------
+   COLLISION DETECTION
+   --------------------------- */
+function isDriveableTile(tx, ty) {
+  if (tx<0 || ty<0 || tx>=CONFIG.mapCols || ty>=CONFIG.mapRows) return false;
+  const t = map[ty][tx];
+  return t === TILE.ROAD || t === TILE.DIRT;
+}
+
+// rectangle collision with tiles: we will sample a few points around the car
+function checkCollision(px, py) {
+  // sample 4 points around the car center (front, back, left, right)
+  const halfW = CONFIG.car.width/2;
+  const halfH = CONFIG.car.height/2;
+  const corners = [
+    {x: px + Math.sin(player.angle) * halfH, y: py - Math.cos(player.angle) * halfH}, // front center
+    {x: px - Math.sin(player.angle) * halfH, y: py + Math.cos(player.angle) * halfH}, // back center
+    {x: px + Math.cos(player.angle) * halfW, y: py + Math.sin(player.angle) * halfW}, // right center
+    {x: px - Math.cos(player.angle) * halfW, y: py - Math.sin(player.angle) * halfW}  // left center
+  ];
+  for (const p of corners) {
+    const tx = Math.floor(p.x / CONFIG.tileSize);
+    const ty = Math.floor(p.y / CONFIG.tileSize);
+    if (!isDriveableTile(tx, ty)) {
+      return { hit: true, tx, ty, tile: map[ty] && map[ty][tx] };
+    }
+  }
+  return { hit: false };
+}
+
+/* ---------------------------
+   GAME LOOP / PHYSICS
+   --------------------------- */
+let lastTime = performance.now();
+let accumulator = 0;
+const timeStep = 1000 / 60; // ms
+
+function updatePhysics(dt) {
+  const carCfg = CONFIG.car;
+
+  // compute forward vector (unit)
+  const fx = Math.sin(player.angle);
+  const fy = -Math.cos(player.angle);
+
+  // input-driven acceleration/brake
+  if (input.up) {
+    player.vx += fx * carCfg.accel;
+    player.vy += fy * carCfg.accel;
+  }
+  if (input.down) {
+    player.vx -= fx * carCfg.brakeForce;
+    player.vy -= fy * carCfg.brakeForce;
+  }
+
+  // handbrake gives short sharp lateral drift and small boost if moving forward
+  if (input.handbrake) {
+    // slightly reduce forward speed and increase lateral velocity for drift
+    player.vx *= (1 - carCfg.handbrakeBoost);
+    player.vy *= (1 - carCfg.handbrakeBoost);
+    // give a tiny forward boost if pressing up
+    if (input.up) {
+      player.vx += fx * 0.08;
+      player.vy += fy * 0.08;
+    }
+  }
+
+  // steering: steer based on current speed magnitude (so steering depends on speed)
+  const speed = Math.hypot(player.vx, player.vy);
+  const steerFactor = clamp(speed / carCfg.maxSpeed, 0, 1);
+  if (input.left) player.angle -= carCfg.steerSpeed * (0.6 + steerFactor*0.9);
+  if (input.right) player.angle += carCfg.steerSpeed * (0.6 + steerFactor*0.9);
+
+  // Update position
+  player.x += player.vx;
+  player.y += player.vy;
+
+  // clamp speed to max forward & reverse
+  const forwardSpeed = player.vx * fx + player.vy * fy; // projection on forward vector
+  if (forwardSpeed > carCfg.maxSpeed) {
+    // scale down velocity to maintain direction but limit forward component
+    const excess = forwardSpeed - carCfg.maxSpeed;
+    player.vx -= fx * excess;
+    player.vy -= fy * excess;
+  }
+  if (forwardSpeed < carCfg.maxReverse) {
+    const excess = forwardSpeed - carCfg.maxReverse;
+    player.vx -= fx * excess;
+    player.vy -= fy * excess;
+  }
+
+  // friction & traction
+  player.vx *= carCfg.friction;
+  player.vy *= carCfg.friction;
+  // apply traction -- reduce lateral velocity
+  // separate velocity into forward and lateral components
+  const forwardV = forwardSpeed;
+  const lateralVx = player.vx - fx * forwardV;
+  const lateralVy = player.vy - fy * forwardV;
+  player.vx = fx * forwardV + lateralVx * carCfg.traction;
+  player.vy = fy * forwardV + lateralVy * carCfg.traction;
+
+  // collision check
+  const col = checkCollision(player.x, player.y);
+  if (col.hit) {
+    // simple response: push back slightly and damp velocity
+    // push away from tile center
+    const tileCx = (col.tx + 0.5) * CONFIG.tileSize;
+    const tileCy = (col.ty + 0.5) * CONFIG.tileSize;
+    const dx = player.x - tileCx;
+    const dy = player.y - tileCy;
+    const dist = Math.max(1, Math.hypot(dx,dy));
+    const push = (CONFIG.tileSize/2 + Math.max(CONFIG.car.width, CONFIG.car.height)/2) - dist;
+    if (push > 0) {
+      player.x += (dx/dist) * push;
+      player.y += (dy/dist) * push;
+      // bounce / slow down
+      player.vx *= 0.3;
+      player.vy *= 0.3;
+    }
+  }
+}
+
+function update(dt) {
+  // physics update with fixed timestep for stability
+  accumulator += dt;
+  while (accumulator >= timeStep) {
+    updatePhysics(timeStep);
+    accumulator -= timeStep;
+  }
+}
+
+/* ---------------------------
+   RENDER LOOP
+   --------------------------- */
+let camX = player.x, camY = player.y; // camera center in internal pixels
+
+function worldToScreen(wx, wy) {
+  // convert world internal pixels to canvas pixels relative to camera
+  const sx = (wx - camX) + CONFIG.internalWidth/2;
+  const sy = (wy - camY) + CONFIG.internalHeight/2;
+  return { x: sx, y: sy };
+}
+
+function render() {
+  // camera smoothing toward player
+  camX += (player.x - camX) * CONFIG.cam.lerp;
+  camY += (player.y - camY) * CONFIG.cam.lerp;
+
+  // clear
+  ctx.fillStyle = '#7ad07a';
+  ctx.fillRect(0,0,CONFIG.internalWidth, CONFIG.internalHeight);
+
+  // determine visible tile range
+  const halfW = CONFIG.internalWidth/2, halfH = CONFIG.internalHeight/2;
+  const left = Math.floor((camX - halfW) / CONFIG.tileSize) - 2;
+  const right = Math.floor((camX + halfW) / CONFIG.tileSize) + 2;
+  const top = Math.floor((camY - halfH) / CONFIG.tileSize) - 2;
+  const bottom = Math.floor((camY + halfH) / CONFIG.tileSize) + 2;
+
+  // draw tiles
+  for (let ty = top; ty <= bottom; ty++) {
+    for (let tx = left; tx <= right; tx++) {
+      // tile pixel coords
+      const px = tx * CONFIG.tileSize;
+      const py = ty * CONFIG.tileSize;
+      const scr = worldToScreen(px, py);
+      // only draw if within canvas bounds
+      if (scr.x + CONFIG.tileSize < -16 || scr.x > CONFIG.internalWidth+16 || scr.y + CONFIG.tileSize < -16 || scr.y > CONFIG.internalHeight+16) continue;
+      // get tile
+      if (tx<0 || ty<0 || tx>=CONFIG.mapCols || ty>=CONFIG.mapRows) {
+        // out of bounds -> fill with dark grass
+        ctx.fillStyle = '#2f7a2f';
+        ctx.fillRect(scr.x, scr.y, CONFIG.tileSize, CONFIG.tileSize);
+        continue;
+      }
+      const tile = map[ty][tx];
+      drawTile(ctx, tile, Math.round(scr.x), Math.round(scr.y), CONFIG.tileSize);
+    }
+  }
+
+  // draw car (centered at player.x, player.y)
+  const carScreen = worldToScreen(player.x, player.y);
+  ctx.save();
+  ctx.translate(Math.round(carScreen.x), Math.round(carScreen.y));
+  ctx.rotate(player.angle);
+  // draw sprite with its center at 0,0
+  const cw = carCanvas.width, ch = carCanvas.height;
+  ctx.drawImage(carCanvas, -cw/2, -ch/2, cw, ch);
+  ctx.restore();
+
+  // draw a subtle shadow under car
+  ctx.fillStyle = 'rgba(0,0,0,0.17)';
+  ctx.beginPath();
+  const shW = cw, shH = Math.max(3, ch*0.28);
+  ctx.ellipse(Math.round(carScreen.x), Math.round(carScreen.y + ch*0.45), shW*0.6, shH, 0, 0, Math.PI*2);
+  ctx.fill();
+
+  // draw mini crosshair at center
+  ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(CONFIG.internalWidth/2-6, CONFIG.internalHeight/2);
+  ctx.lineTo(CONFIG.internalWidth/2+6, CONFIG.internalHeight/2);
+  ctx.moveTo(CONFIG.internalWidth/2, CONFIG.internalHeight/2-6);
+  ctx.lineTo(CONFIG.internalWidth/2, CONFIG.internalHeight/2+6);
+  ctx.stroke();
+
+  // update minimap
+  renderMinimap();
+
+  // HUD update
+  renderHUD();
+}
+
+function renderMinimap() {
+  const mW = miniCanvas.width, mH = miniCanvas.height;
+  const cols = CONFIG.mapCols, rows = CONFIG.mapRows;
+  // clear
+  miniCtx.clearRect(0,0,mW,mH);
+  // draw small thumbnail of map (scaled)
+  const cellW = mW / cols;
+  const cellH = mH / rows;
+  // paint each tile as a tiny rect — optimize by sampling blocks for large maps
+  for (let r=0;r<rows;r++) {
+    for (let c=0;c<cols;c++) {
+      const t = map[r][c];
+      switch(t) {
+        case TILE.GRASS: miniCtx.fillStyle = '#3c9a3c'; break;
+        case TILE.DIRT: miniCtx.fillStyle = '#8b6f3f'; break;
+        case TILE.ROAD: miniCtx.fillStyle = '#3e3e3e'; break;
+        case TILE.WATER: miniCtx.fillStyle = '#286b9a'; break;
+        case TILE.TREE: miniCtx.fillStyle = '#145a23'; break;
+        default: miniCtx.fillStyle = '#000';
+      }
+      miniCtx.fillRect(Math.floor(c*cellW), Math.floor(r*cellH), Math.ceil(cellW), Math.ceil(cellH));
+    }
+  }
+  // draw player marker
+  miniCtx.fillStyle = '#ffef6b';
+  const px = (player.x / (CONFIG.mapCols*CONFIG.tileSize)) * mW;
+  const py = (player.y / (CONFIG.mapRows*CONFIG.tileSize)) * mH;
+  miniCtx.fillRect(Math.max(0,px-2), Math.max(0,py-2), 4,4);
+  // border
+  miniCtx.strokeStyle = 'rgba(255,255,255,0.12)';
+  miniCtx.strokeRect(0,0,mW-1,mH-1);
+}
+
+function renderHUD() {
+  const speed = Math.hypot(player.vx, player.vy);
+  // convert to relative 0..1 speed
+  const speedPercent = clamp(speed / CONFIG.car.maxSpeed, 0, 1);
+  const kmh = Math.round(speed * 40); // arbitrary conversion for display
+  hud.innerHTML = `<div style="font-weight:700">${kmh} km/h</div>
+    <div class="small">Speed ${ (speedPercent*100).toFixed(0)}% &nbsp;|&nbsp; Angle ${(player.angle*180/Math.PI).toFixed(0)}°</div>
+    <div class="small">Position: ${Math.floor(player.x)}, ${Math.floor(player.y)}</div>`;
+}
+
+/* ---------------------------
+   MAIN LOOP
+   --------------------------- */
+function frame(now) {
+  const dt = now - lastTime;
+  lastTime = now;
+  update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+/* ---------------------------
+   OPTIONAL: Resize handling to maintain pixel scale
+   --------------------------- */
+// The <canvas> CSS size is set in the markup (960x720). If you change it or want to support responsive,
+// you can recalc style sizes here while keeping ctx.imageSmoothingEnabled=false to preserve pixels.
+// For now we preserve the fixed scaled size from the HTML / CSS.
+window.addEventListener('resize', ()=> {
+  // placeholder: you could implement dynamic scaling here
+});
+
+/* ---------------------------
+   TWEAKS & EXTENSIONS (notes)
+   --------------------------- */
+/*
+  This file is intended to be a full but minimal engine you can tweak:
+   - To change tile visuals: edit drawTile()
+   - To use external sprites: replace carCanvas drawing with an image and set drawImage parameters
+   - To adjust world size: change CONFIG.mapCols / mapRows (also minimap scaling)
+   - To create a more complex road network: replace generateMap() with a dataset or a nicer procedural generator
+   - To improve collisions: implement polygon vs tile detection and sliding response
+   - To add sound: use WebAudio and play engine loop based on speed
+   - To add AI traffic: spawn other car objects and apply the same physics & pathfinding
+   - To add inventory / pickups: render items on tiles and detect overlap with player
+   - To export map: serialize the `map` array to JSON and save to localStorage / server
+*/
+/* ---------------------------
+   QUICK CONTROLS SUMMARY (for clarity)
+   ---------------------------
+   W / ArrowUp    : accelerate forward
+   S / ArrowDown  : brake / reverse
+   A / ArrowLeft  : steer left
+   D / ArrowRight : steer right
+   Space          : handbrake (drift)
+   --------------------------- */
+
+</script>
+</body>
+</html>
